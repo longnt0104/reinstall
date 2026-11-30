@@ -121,6 +121,7 @@ Usage: $reinstall_____ anolis      7|8|23
 
                        For Linux Only:
                        [--no-cloud-kernel]         (only for Debian/Ubuntu/Alpine/openSUSE)
+                       [--lacp MAC[,MAC...]]       (only for Ubuntu, or alpine --hold 1: 802.3ad bond0 from these NICs)
 
        Manual:         https://github.com/bin456789/reinstall
 
@@ -2426,6 +2427,11 @@ verify_os_args() {
     windows) [ -n "$image_name" ] || error_and_exit "Install Windows need --image-name." ;;
     esac
 
+    # lacp only wired into the Ubuntu cloud-init path and the Alpine live dry-run
+    if [ -n "$lacp_macs" ] && ! { [ "$distro" = ubuntu ] || is_alpine_live; }; then
+        error_and_exit "--lacp only supports Ubuntu (or alpine with --hold 1)."
+    fi
+
     # 不能同时使用证书和密码
     if [ -n "$password" ] && [ -n "$ssh_keys" ]; then
         error_and_exit "Cannot set both password and ssh key."
@@ -3765,7 +3771,7 @@ build_extra_cmdline() {
     # https://answers.launchpad.net/ubuntu/+question/249456
     # https://salsa.debian.org/installer-team/rootskel/-/blob/master/src/lib/debian-installer-startup.d/S02module-params?ref_type=heads
     for key in confhome hold force_boot_mode force_cn cloud_image no_cloud_kernel main_disk \
-        force_old_windows_setup no_auto_drivers no_lockout_threshold \
+        force_old_windows_setup no_auto_drivers no_lockout_threshold lacp_macs \
         elts deb_mirror \
         username ssh_port rdp_port web_port web_path allow_ping; do
         value=${!key}
@@ -4521,14 +4527,26 @@ get_ip_conf_cmd() {
     is_in_china && is_in_china=true || is_in_china=false
 
     sh=/initrd-network.sh
-    if is_found_ipv4_netconf && is_found_ipv6_netconf && [ "$ipv4_mac" = "$ipv6_mac" ]; then
-        echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs'"
+    if [ -n "$lacp_macs" ]; then
+        # bond0 carries every address: run once, never per-MAC
+        # the MAC argument is ignored by initrd-network.sh in bond mode
+        if is_found_ipv4_netconf; then
+            v6_addr='' v6_gw='' v6_extra=''
+            if is_found_ipv6_netconf; then
+                v6_addr=$ipv6_addr v6_gw=$ipv6_gateway v6_extra=$ipv6_extra_addrs
+            fi
+            echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '$v6_addr' '$v6_gw' '$is_in_china' '$v6_extra' '$lacp_macs'"
+        else
+            echo "'$sh' '$ipv6_mac' '' '' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs' '$lacp_macs'"
+        fi
+    elif is_found_ipv4_netconf && is_found_ipv6_netconf && [ "$ipv4_mac" = "$ipv6_mac" ]; then
+        echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs' '$lacp_macs'"
     else
         if is_found_ipv4_netconf; then
-            echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '' '' '$is_in_china' ''"
+            echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '' '' '$is_in_china' '' '$lacp_macs'"
         fi
         if is_found_ipv6_netconf; then
-            echo "'$sh' '$ipv6_mac' '' '' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs'"
+            echo "'$sh' '$ipv6_mac' '' '' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs' '$lacp_macs'"
         fi
     fi
 }
@@ -4556,6 +4574,39 @@ mod_initrd_alpine() {
                 find $modloop_dir -name ipv6.ko -exec cp {} $ipv6_dir/ \;
             fi
         fi
+    fi
+
+    # hack 1b --lacp: the alpine initramfs has no bonding.ko, pull it (and its deps) out of modloop
+    # modloop is only mounted after configure_ip, so it must live inside the initramfs
+    if [ -n "$lacp_macs" ]; then
+        kver=$(basename "$(find $initrd_dir/lib/modules -mindepth 1 -maxdepth 1 -type d | head -n1)")
+        modloop_file=$tmp/modloop_file
+        modloop_dir=$tmp/modloop_dir_bond
+        [ -f $modloop_file ] || curl -Lo $modloop_file $nextos_modloop
+        mkdir_clear $modloop_dir
+
+        # extract_from_modloop PATH...  (paths relative to the squashfs root)
+        extract_from_modloop() {
+            if is_in_windows; then
+                7z x $modloop_file -o$modloop_dir -y "$@" >/dev/null
+            else
+                install_pkg unsquashfs
+                unsquashfs -f -d $modloop_dir $modloop_file "$@" >/dev/null
+            fi
+        }
+
+        extract_from_modloop "modules/$kver/modules.dep"
+        # line: kernel/drivers/net/bonding/bonding.ko.gz: dep1 dep2 ...
+        dep_line=$(grep -E '^kernel/drivers/net/bonding/bonding\.ko' $modloop_dir/modules/$kver/modules.dep) ||
+            error_and_exit "bonding.ko not found in modloop."
+        bond_files=$(echo "$dep_line" | tr -d ':' | tr ' ' '\n' | grep .)
+        # shellcheck disable=SC2046,SC2086
+        extract_from_modloop $(for f in $bond_files; do echo "modules/$kver/$f"; done)
+        for f in $bond_files; do
+            [ -f "$modloop_dir/modules/$kver/$f" ] || error_and_exit "Missing $f from modloop."
+            mkdir -p "$initrd_dir/lib/modules/$kver/$(dirname "$f")"
+            cp "$modloop_dir/modules/$kver/$f" "$initrd_dir/lib/modules/$kver/$f"
+        done
     fi
 
     # hack 下载 dhcpcd
@@ -5415,6 +5466,14 @@ while true; do
     --no-auto-drivers)
         no_auto_drivers=1
         shift
+        ;;
+    --lacp)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        lacp_macs=$(to_lower <<<"$2" | tr -d ' ')
+        if ! grep -Eiq '^([0-9a-f]{2}:){5}[0-9a-f]{2}(,([0-9a-f]{2}:){5}[0-9a-f]{2})*$' <<<"$lacp_macs"; then
+            error_and_exit "Invalid $1 value: $2 (use aa:bb:cc:dd:ee:ff,11:22:33:44:55:66)"
+        fi
+        shift 2
         ;;
     --no-lockout | --no-lockout-threshold)
         no_lockout_threshold=1

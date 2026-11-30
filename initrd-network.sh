@@ -13,6 +13,7 @@ ipv6_addr=$4
 ipv6_gateway=$5
 is_in_china=$6
 ipv6_extra_addrs=$7
+lacp_macs=$8 # comma separated; non-empty = build 802.3ad bond0 from these NICs
 
 DHCP_TIMEOUT=15
 DNS_FILE_TIMEOUT=5
@@ -445,6 +446,75 @@ flush_ipv6_config() {
     flush_ipv6_dns
 }
 
+# find a NIC name by MAC (slaves of a bond are skipped, see get_ethx)
+get_dev_by_mac() {
+    ip -o link | grep -i "$1" | grep -v master | cut -d' ' -f2 | cut -d: -f1 | grep .
+}
+
+# build bond0 (802.3ad / LACP) from $lacp_macs, then use its MAC as $mac_addr
+# so the rest of this script treats bond0 like any other NIC
+setup_lacp_bond() {
+    bond=bond0
+    echo "Setting up LACP $bond from: $lacp_macs" >&2
+
+    if ! [ -e /sys/class/net/bonding_masters ]; then
+        modprobe bonding max_bonds=0 || {
+            echo "modprobe bonding failed" >&2
+            return 1
+        }
+    fi
+
+    # wait for the member NIC drivers
+    slaves=
+    for m in $(echo "$lacp_macs" | tr ',' ' '); do
+        dev=
+        for i in $(seq 20); do
+            if dev=$(get_dev_by_mac "$m"); then
+                break
+            fi
+            dev=
+            sleep 1
+        done
+        if [ -z "$dev" ]; then
+            echo "LACP member not found: $m" >&2
+            continue
+        fi
+        slaves="$slaves $dev"
+    done
+    if [ -z "$slaves" ]; then
+        echo "No LACP member found" >&2
+        return 1
+    fi
+
+    if ! [ -d /sys/class/net/$bond ]; then
+        echo "+$bond" >/sys/class/net/bonding_masters
+    fi
+    # mode / options can only be set while the bond is down and has no slaves
+    echo 802.3ad >/sys/class/net/$bond/bonding/mode
+    echo 100 >/sys/class/net/$bond/bonding/miimon
+    echo layer2+3 >/sys/class/net/$bond/bonding/xmit_hash_policy
+
+    for dev in $slaves; do
+        ip link set dev "$dev" down
+        echo "+$dev" >/sys/class/net/$bond/bonding/slaves || echo "enslave $dev failed" >&2
+    done
+    ip link set dev $bond up
+
+    # wait for LACP negotiation (switch side), carrier = at least one active port
+    for i in $(seq 60); do
+        [ "$(cat /sys/class/net/$bond/carrier 2>/dev/null)" = 1 ] && break
+        sleep 1
+    done
+    echo "$bond carrier=$(cat /sys/class/net/$bond/carrier 2>/dev/null) slaves=$(cat /sys/class/net/$bond/bonding/slaves)" >&2
+
+    # the bond MAC is the first slave's MAC; make the rest of the script find bond0 with it
+    mac_addr=$(cat /sys/class/net/$bond/address)
+}
+
+if [ -n "$lacp_macs" ]; then
+    setup_lacp_bond
+fi
+
 for i in $(seq 20); do
     if ethx=$(get_ethx); then
         break
@@ -705,6 +775,7 @@ done
 for conf in \
     ethx \
     mac_addr \
+    lacp_macs \
     ipv4_addr \
     ipv4_gateway \
     ipv6_addr \

@@ -3490,13 +3490,40 @@ create_cloud_init_network_config() {
     config_id=0
     for ethx in $(get_eths); do
         get_netconf_to mac_addr
+        # --lacp: ethx is bond0, mac_addr is meaningless, members come from lacp_macs
+        lacp_macs=$(cat /dev/netconf/$ethx/lacp_macs 2>/dev/null || true)
 
-        # shellcheck disable=SC2154
-        yq -i ".network.version=1 |
-           .network.config[$config_id].type=\"physical\" |
-           .network.config[$config_id].name=\"$ethx\" |
-           .network.config[$config_id].mac_address=(\"$mac_addr\" | . style=\"single\")
-           " $ci_file
+        if [ -n "$lacp_macs" ]; then
+            # one physical entry per member (matched by MAC), then the bond on top
+            member_names=
+            member_id=0
+            for member_mac in $(echo "$lacp_macs" | tr ',' ' '); do
+                yq -i ".network.version=1 |
+                   .network.config[$config_id].type=\"physical\" |
+                   .network.config[$config_id].name=\"bm$member_id\" |
+                   .network.config[$config_id].mac_address=(\"$member_mac\" | . style=\"single\")
+                   " $ci_file
+                member_names="$member_names \"bm$member_id\","
+                member_id=$((member_id + 1))
+                config_id=$((config_id + 1))
+            done
+            member_names=${member_names%,}
+            yq -i ".network.version=1 |
+               .network.config[$config_id].type=\"bond\" |
+               .network.config[$config_id].name=\"bond0\" |
+               .network.config[$config_id].bond_interfaces=[$member_names] |
+               .network.config[$config_id].params.bond-mode=\"802.3ad\" |
+               .network.config[$config_id].params.bond-miimon=100 |
+               .network.config[$config_id].params.bond-xmit-hash-policy=\"layer2+3\"
+               " $ci_file
+        else
+            # shellcheck disable=SC2154
+            yq -i ".network.version=1 |
+               .network.config[$config_id].type=\"physical\" |
+               .network.config[$config_id].name=\"$ethx\" |
+               .network.config[$config_id].mac_address=(\"$mac_addr\" | . style=\"single\")
+               " $ci_file
+        fi
 
         subnet_id=0
 
