@@ -5225,6 +5225,7 @@ img:               debian ubuntu centos almalinux rocky fedora redhat oracle ano
 installer          debian ubuntu centos almalinux rocky fedora kali
 no-cloud-kernel    debian ubuntu kali alpine opensuse
 minimal            ubuntu
+lacp:              ubuntu alpine
 EOF
         if [ -n "$distro" ]; then
             grep -w "$distro"
